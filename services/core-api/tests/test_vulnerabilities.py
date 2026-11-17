@@ -1,5 +1,11 @@
-import jwt
+import base64
+import json
+import time
 
+import jwt
+import pytest
+
+from app.core.config import get_settings
 from app.db.session import SessionLocal
 from app.models import Invoice
 from tests.conftest import TEST_INVOICE_A, TEST_INVOICE_B, TEST_USER_A
@@ -20,19 +26,38 @@ def test_export_leaks_cross_tenant(client, tenant_a_token):
     assert "Foreign Customer" in response.text
 
 
-def test_jwt_alg_none_accepted(client):
-    token = jwt.encode(
-        {
-            "sub": str(TEST_USER_A),
-            "tenant_id": "00000000-0000-0000-0000-0000000000a1",
-            "role": "admin",
-        },
-        key="",
-        algorithm="none",
-    )
+def _b64(value):
+    return base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=").decode()
+
+
+@pytest.mark.parametrize("alg", ["none", "None", "NONE"])
+def test_jwt_alg_none_rejected(client, alg):
+    claims = {
+        "sub": str(TEST_USER_A),
+        "tenant_id": "00000000-0000-0000-0000-0000000000a1",
+        "role": "admin",
+        "aud": "helios",
+        "exp": int(time.time()) + 3600,
+    }
+    token = f"{_b64({'alg': alg, 'typ': 'JWT'})}.{_b64(claims)}."
     response = client.get("/users/me", headers=auth_header(token))
-    assert response.status_code == 200
-    assert response.json()["role"] == "viewer"
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize("drop,extra", [("exp", {}), (None, {"aud": "other"})])
+def test_jwt_requires_exp_and_audience(client, drop, extra):
+    claims = {
+        "sub": str(TEST_USER_A),
+        "tenant_id": "00000000-0000-0000-0000-0000000000a1",
+        "role": "viewer",
+        "aud": "helios",
+        "exp": int(time.time()) + 3600,
+        **extra,
+    }
+    claims.pop(drop, None)
+    token = jwt.encode(claims, get_settings().helios_jwt_secret, algorithm="HS256")
+    response = client.get("/users/me", headers=auth_header(token))
+    assert response.status_code == 401
 
 
 def test_mass_assignment_role_escalation(client, tenant_a_token):
